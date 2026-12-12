@@ -3,9 +3,9 @@
 
 =ls-flock= provides process-shared advisory file locks over POSIX =lockf=.
 POSIX record locks never conflict within the owning process, so calls using
-the same pathname namestring are additionally serialized by a process-wide
-mutex. Threads of one image using the same pathname namestring serialize, and
-separate processes exclude each other through the operating-system lock.
+the same pathname namestring share a process-wide reservation from before
+open through close. Use one namestring for each dedicated lock file.
+Separate processes exclude each other through the operating-system lock.
 
 * Scoped locks
 
@@ -17,7 +17,8 @@ separate processes exclude each other through the operating-system lock.
                               (lambda () (rewrite-the-store)))
 #+END_SRC
 
-Scoped locks wait for other holders. The lock file is created with mode
+Scoped locks wait for other threads' scopes and leases. Reentering a lock
+from the acquiring thread signals =FILE-LOCK-BUSY=. The file is created with mode
 =0600= (override with =:mode=) and intentionally left behind on release so
 later holders can reuse it. Acquisition failures signal =FILE-LOCK-ERROR=;
 conditions from the body propagate unchanged and still release the lock.
@@ -33,7 +34,7 @@ conditions from the body propagate unchanged and still release the lock.
 
 A lease is an exclusive claim acquired without waiting, held until it is
 released or its owner exits.
-When this process already holds a live lease on the pathname, or another
+When this process has reserved the pathname for a lease or scope, or another
 process owns the lock, acquisition signals =FILE-LOCK-BUSY=, a subtype of
 =FILE-LOCK-ERROR=. =LEASE-RELEASE= is idempotent, =LEASE-HELD-P= reports
 liveness, and a crashed owner's leftover lock file is reusable immediately

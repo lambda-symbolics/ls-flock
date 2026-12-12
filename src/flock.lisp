@@ -39,27 +39,43 @@
 
 ;;;; -- In-Process Serialization --
 
-;;; POSIX record locks never conflict within the owning process, so every
-;;; lock file is paired with one process-wide mutex. Without it, two threads
-;;; of one image would both pass the operating-system lock. Windows locks do
-;;; conflict between handles of one process, but the mutex keeps the two
-;;; halves behaving alike and makes reentrancy detection independent of the
-;;; host.
+;;; POSIX record locks are process-wide. Even closing a second descriptor
+;;; can drop a live lock. Reserve the name before opening it and through
+;;; close, regardless of which public API acquired it.
 
 (defvar *flock-table-lock*
   (bordeaux-threads:make-lock "ls-flock tables")
-  "Serialize the in-process mutex and held-lease registries.")
+  "Serialize local reservations and lease release.")
 
-(defvar *flock-in-process-locks* (make-hash-table :test #'equal)
-  "Map lock file namestrings to their process-wide mutexes.")
+(defstruct reservation
+  "A single acquisition, with a wait queue allocated only on contention."
+  (owner (bordeaux-threads:current-thread))
+  (queue nil)
+  (lease nil))
 
-(defun flock--in-process-lock (pathname)
-  "Return the process-wide mutex serializing PATHNAME's file lock."
+(defvar *flock-reservations* (make-hash-table :test #'equal)
+  "Map namestrings to current acquisitions, including those waiting on the OS.")
+
+(defun flock--reserve (key wait-p)
+  "Reserve KEY or return NIL on contention if waiting is disabled or recursive."
   (bordeaux-threads:with-lock-held (*flock-table-lock*)
-    (let ((key (namestring pathname)))
-      (or (gethash key *flock-in-process-locks*)
-          (setf (gethash key *flock-in-process-locks*)
-                (bordeaux-threads:make-lock key))))))
+    (loop for current = (gethash key *flock-reservations*)
+          while current
+          do (when (or (not wait-p)
+                       (eq (reservation-owner current) (bordeaux-threads:current-thread)))
+               (return-from flock--reserve nil))
+             (unless (reservation-queue current)
+               (setf (reservation-queue current) (sb-thread:make-waitqueue)))
+             (sb-sys:with-interrupts
+               (sb-thread:condition-wait (reservation-queue current) *flock-table-lock*)))
+    (setf (gethash key *flock-reservations*) (make-reservation))))
+
+(defun flock--forget (key)
+  "Remove KEY under the table lock and wake waiters to recheck the table."
+  (let ((queue (reservation-queue (gethash key *flock-reservations*))))
+    (remhash key *flock-reservations*)
+    (when queue
+      (sb-thread:condition-broadcast queue))))
 
 
 ;;;; -- Scoped Locks --
@@ -68,18 +84,26 @@
   "Call FUNCTION while exclusively holding PATHNAME's advisory lock.
 
 Waits for other processes and serializes this process's own threads
-through a per-pathname mutex. The empty lock file is created with MODE
+through a per-name reservation. Recursive acquisition signals FILE-LOCK-BUSY.
+The empty lock file is created with MODE
 when missing and intentionally left behind on release, so later holders
 can reuse it. Acquisition failures signal FILE-LOCK-ERROR; conditions
 from FUNCTION propagate unchanged."
-  (bordeaux-threads:with-lock-held ((flock--in-process-lock pathname))
-    (let ((descriptor (flock--open pathname mode)))
+  ;; Install unwind cleanup before allowing interruption of a holder.
+  (sb-sys:without-interrupts
+    (let ((key (namestring pathname)))
+      (unless (sb-sys:allow-with-interrupts (flock--reserve key t))
+        (flock--busy pathname))
       (unwind-protect
-           (progn
-             (flock--lock descriptor pathname)
-             (funcall function))
-        (flock--unlock descriptor)
-        (flock--close descriptor)))))
+           (let ((descriptor (flock--open pathname mode)))
+             (unwind-protect
+                  (sb-sys:with-local-interrupts
+                    (flock--lock descriptor pathname)
+                    (funcall function))
+               (flock--unlock descriptor)
+               (flock--close descriptor)))
+        (bordeaux-threads:with-lock-held (*flock-table-lock*)
+          (flock--forget key))))))
 
 (defmacro with-file-lock ((pathname &key (mode #o600)) &body body)
   "Evaluate BODY while exclusively holding PATHNAME's advisory lock."
@@ -101,9 +125,6 @@ from FUNCTION propagate unchanged."
     :documentation "The open descriptor holding the lock, or NIL after release."))
   (:documentation "A process-lifetime exclusive lease on one lock file."))
 
-(defvar *flock-held-leases* (make-hash-table :test #'equal)
-  "Map lock file namestrings to leases held by this process.")
-
 (defun lease-held-p (lease)
   "Return true when LEASE still owns an open lock descriptor."
   (not (null (lease--descriptor lease))))
@@ -111,33 +132,27 @@ from FUNCTION propagate unchanged."
 (defun lease-acquire (pathname &key (mode #o600))
   "Acquire a process-lifetime exclusive lease on PATHNAME without waiting.
 
-Signals FILE-LOCK-BUSY when this process already holds a live lease on
-PATHNAME or another process owns the lock. The empty lock file may
+Signals FILE-LOCK-BUSY when this process has reserved PATHNAME for a
+lease or scope, or another process owns the lock. The empty lock file may
 remain after release or a crash; a later acquisition reuses it as soon
 as the former owner has released it or exited."
-  (bordeaux-threads:with-lock-held (*flock-table-lock*)
-    (let* ((key      (namestring pathname))
-           (existing (gethash key *flock-held-leases*)))
-      ;; The registry check and the operating-system lock must fall under
-      ;; one mutex: POSIX record locks never conflict within the owning
-      ;; process, so two racing threads would otherwise both acquire.
-      (when (and existing (lease-held-p existing))
+  (sb-sys:without-interrupts
+    (let* ((key         (namestring pathname))
+           (reservation (flock--reserve key nil))
+           (descriptor  nil))
+      (unless reservation
         (flock--busy pathname))
-      (when existing
-        (remhash key *flock-held-leases*))
-      (let ((descriptor (flock--open pathname mode))
-            (acquired-p nil))
-        (unwind-protect
-             (progn
-               (flock--try-lock descriptor pathname)
-               (let ((lease (make-instance 'lease
-                                           :pathname   pathname
-                                           :descriptor descriptor)))
-                 (setf (gethash key *flock-held-leases*) lease
-                       acquired-p t)
-                 lease))
-          (unless acquired-p
-            (flock--close descriptor)))))))
+      (unwind-protect
+           (progn
+             (setf descriptor (flock--open pathname mode))
+             (flock--try-lock descriptor pathname)
+             (setf (reservation-lease reservation)
+                   (make-instance 'lease :pathname pathname :descriptor descriptor)))
+        (unless (reservation-lease reservation)
+          (when descriptor
+            (flock--close descriptor))
+          (bordeaux-threads:with-lock-held (*flock-table-lock*)
+            (flock--forget key)))))))
 
 (defun reset-after-fork ()
   "Drop lock state a fork child inherited from its parent.
@@ -145,19 +160,16 @@ as the former owner has released it or exited."
 POSIX record locks are not inherited across fork: the child owns none
 of its parent's locks, while the copied tables claim otherwise. This
 closes the child's copies of held lease descriptors, marks those
-leases released, and clears both in-process tables. Call it in a fork
+leases released, and clears local reservations. Call it in a fork
 child before using ls-flock, never in a process whose own leases are
 still live."
   (bordeaux-threads:with-lock-held (*flock-table-lock*)
-    (maphash (lambda (key lease)
-               (declare (ignore key))
-               (let ((descriptor (lease--descriptor lease)))
-                 (when descriptor
-                   (setf (lease--descriptor lease) nil)
-                   (flock--close descriptor))))
-             *flock-held-leases*)
-    (clrhash *flock-held-leases*)
-    (clrhash *flock-in-process-locks*))
+    (loop for reservation being the hash-values of *flock-reservations*
+          for lease = (reservation-lease reservation)
+          when lease
+            do (flock--close (lease--descriptor lease))
+               (setf (lease--descriptor lease) nil))
+    (clrhash *flock-reservations*))
   nil)
 
 (defun lease-release (lease)
@@ -165,13 +177,13 @@ still live."
 
 Closing the descriptor is the final authority even when an explicit
 unlock reports an operating-system failure."
-  (bordeaux-threads:with-lock-held (*flock-table-lock*)
-    (let ((descriptor (lease--descriptor lease))
-          (key        (namestring (lease-pathname lease))))
-      (when descriptor
-        (when (eq (gethash key *flock-held-leases*) lease)
-          (remhash key *flock-held-leases*))
-        (setf (lease--descriptor lease) nil)
-        (flock--unlock descriptor)
-        (flock--close descriptor))))
+  (sb-sys:without-interrupts
+    (bordeaux-threads:with-lock-held (*flock-table-lock*)
+      (let ((descriptor (lease--descriptor lease))
+            (key        (namestring (lease-pathname lease))))
+        (when descriptor
+          (setf (lease--descriptor lease) nil)
+          (flock--unlock descriptor)
+          (flock--close descriptor)
+          (flock--forget key)))))
   nil)

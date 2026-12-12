@@ -133,6 +133,34 @@
                                "--eval" program)
                          :ignore-error-status t))))
       (unwind-protect
+           (progn
+             (check (signals file-lock-busy (with-file-lock (pathname) nil))
+                    "a scoped lock entered recursively under a lease")
+             (check (= (probe-exit-code) 7) "a rejected scope dropped the lease")
+             (let ((waiter (bordeaux-threads:make-thread
+                            (lambda () (with-file-lock (pathname) :entered)))))
+               (unwind-protect
+                    (check (sb-ext:wait-for
+                            (bordeaux-threads:with-lock-held (ls-flock::*flock-table-lock*)
+                              (let ((entry (gethash (namestring pathname)
+                                                    ls-flock::*flock-reservations*)))
+                                (and entry (ls-flock::reservation-queue entry))))
+                            :timeout 5)
+                           "a second thread did not wait for lease release")
+                 (lease-release lease))
+               (check (eq :entered (sb-thread:join-thread waiter :timeout 5 :default nil))
+                      "the scoped waiter did not resume")))
+        (lease-release lease))
+      (with-file-lock (pathname)
+        (check (signals file-lock-busy (lease-acquire pathname))
+               "a lease entered under a scope")
+        (check (bordeaux-threads:join-thread
+                (bordeaux-threads:make-thread
+                 (lambda () (signals file-lock-busy (lease-acquire pathname)))))
+               "a second thread acquired a lease under a scope")
+        (check (= (probe-exit-code) 7) "a rejected lease dropped the scope"))
+      (setf lease (lease-acquire pathname))
+      (unwind-protect
            (check (= (probe-exit-code) 7)
                   "another process acquired a held lease's lock")
         (lease-release lease))
@@ -185,6 +213,15 @@
            (tests--scoped-locks root)
            (tests--thread-exclusion root)
            (tests--leases root)
+           (let ((before (hash-table-count ls-flock::*flock-reservations*)))
+             (dotimes (index 500)
+               (with-file-lock ((merge-pathnames (format nil "item-~D.lock" index) root)) nil))
+             (check (signals ls-flock:file-lock-error (with-file-lock (root) nil))
+                    "opening a directory did not fail")
+             (check (signals ls-flock:file-lock-error (lease-acquire root))
+                    "leasing a directory did not fail")
+             (check (= before (hash-table-count ls-flock::*flock-reservations*))
+                    "completed or failed acquisitions retained reservations"))
            (tests--fork-reset root)
            #+sbcl (tests--cross-process root))
       (uiop:delete-directory-tree root
