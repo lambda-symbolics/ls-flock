@@ -36,6 +36,7 @@
            "a scoped lock did not return its body value")
     (check (probe-file pathname)
            "the lock file was not left behind for later holders")
+    #-win32
     (check (= (logand (sb-posix:stat-mode
                        (sb-posix:stat (namestring pathname)))
                       #o777)
@@ -95,20 +96,214 @@
       (lease-release replacement)))
   nil)
 
+#+(and sbcl (not win32))
 (defun tests--fork-reset (root)
-  "Exercise the fork child table reset without an actual fork."
+  "An actual fork discards child state without dropping the parent's kernel lock."
   (let* ((pathname (merge-pathnames "fork-reset.lock" root))
-         (lease    (lease-acquire pathname)))
-    (reset-after-fork)
-    (check (not (lease-held-p lease))
-           "reset did not mark inherited leases released")
-    (let ((replacement (lease-acquire pathname)))
-      (check (lease-held-p replacement)
-             "reset state blocked a fresh acquisition")
-      (lease-release replacement)))
-  nil)
+         (lease    (lease-acquire pathname))
+         (pid      (bordeaux-threads:with-lock-held
+                       ((ls-flock::flock-state-mutex ls-flock::*flock-state*))
+                     (let ((child (sb-posix:fork)))
+                       (when (zerop child)
+                         ;; Reset before even unwinding the inherited mutex scope.
+                         (sb-posix:exit
+                          (handler-case
+                              (progn
+                                (reset-after-fork)
+                                (if (and (not (lease-held-p lease))
+                                         (ls-flock:file-lock-busy-p pathname))
+                                    0 1))
+                            (error () 2))))
+                       child))))
+    (unwind-protect
+         (multiple-value-bind (reaped status)
+             (sb-ext:with-timeout 5 (sb-posix:waitpid pid 0))
+           (check (and (= reaped pid) (zerop status)) "the fork child did not observe its parent lock")
+           (setf pid nil)
+           (check (lease-held-p lease) "fork reset abandoned the parent's lease"))
+      (when pid
+        (ignore-errors (sb-posix:kill pid sb-posix:sigkill))
+        (ignore-errors (sb-posix:waitpid pid 0)))
+      (lease-release lease))))
 
+#+(and sbcl (not win32))
+(defun tests--restart-reset (root)
+  "An image init hook must forget a stale descriptor number without closing it."
+  (let ((ls-flock::*flock-state* nil))
+    (let* ((pathname   (merge-pathnames "restart-reset.lock" root))
+           (lease      (lease-acquire pathname))
+           (descriptor (ls-flock::lease--descriptor lease)))
+      (unwind-protect
+           (progn
+             (check (member 'ls-flock:reset-after-restart sb-ext:*init-hooks*)
+                    "saved-image init hook was not installed")
+             (ls-flock:reset-after-restart)
+             (check (not (lease-held-p lease)) "restart left a saved lease live")
+             (lease-release lease)
+             (check (sb-posix:fstat descriptor) "restart closed a potentially reused descriptor"))
+        (ls-flock::flock--close descriptor)))))
+
+(defun tests--guarded-leases (root)
+  "Check persistent probes, guarded unlink, stale releases, and fallback."
+  (let ((pathname (merge-pathnames "guarded.lock" root))
+        (guard    (merge-pathnames "guard.lock" root)))
+    (check (not (ls-flock:file-lock-busy-p pathname)) "missing probe reported busy")
+    (check (not (probe-file pathname)) "missing probe created a file")
+    (let ((lease (lease-acquire pathname :guard-pathname guard)))
+      (check (ls-flock:file-lock-busy-p pathname :guard-pathname guard) "guarded lease not busy")
+      (lease-release lease)
+      (check (not (probe-file pathname)) "guarded release did not remove the file")
+      (let ((successor (lease-acquire pathname :guard-pathname guard)))
+        (lease-release lease)
+        (check (and (probe-file pathname) (lease-held-p successor)) "stale release touched successor")
+        (call-with-file-lock guard (lambda () (lease-release successor)))
+        (check (and (not (lease-held-p successor)) (probe-file pathname))
+               "failed guard acquisition did not release without unlinking")))
+    (check (not (ls-flock:file-lock-busy-p pathname :guard-pathname guard)) "stale file reported busy")
+    (check (and (not (probe-file pathname)) (probe-file guard)) "guarded free probe did not clean up")))
+
+#+(and sbcl (not win32))
+(defun tests--aliases (root)
+  "Resolve hard and symbolic aliases without closing a descriptor on the held inode."
+  (let ((path (merge-pathnames "held.lock" root))
+        (hard (merge-pathnames "hard.lock" root))
+        (soft (merge-pathnames "soft.lock" root)))
+    (call-with-file-lock
+     path
+     (lambda ()
+       (sb-posix:link (namestring path) (namestring hard))
+       (sb-posix:symlink (namestring path) (namestring soft))
+       (dolist (alias (list hard soft))
+         (multiple-value-bind (busy-p pid) (ls-flock:file-lock-busy-p alias)
+           (check (and busy-p (= pid (sb-posix:getpid))) "alias did not report its local owner")))
+       (let ((pid (sb-posix:fork)))
+         (when (zerop pid)
+           (sb-posix:exit (if (ls-flock:file-lock-busy-p hard) 0 3)))
+         (multiple-value-bind (reaped status)
+             (sb-ext:with-timeout 5 (sb-posix:waitpid pid 0))
+           (check (and (= reaped pid) (zerop status)) "alias probe dropped the kernel lock")))))
+    (check (equal '(one two)
+                  (multiple-value-list
+                   (ls-flock:call-with-file-locks (list path hard soft path)
+                                                  (lambda () (values 'one 'two)))))
+           "ordered aliases did not preserve body values")))
+
+#+win32
+(sb-alien:define-alien-routine ("CreateHardLinkW" tests--create-hard-link)
+    sb-alien:int
+  (alias (sb-alien:c-string :external-format :ucs-2le))
+  (target (sb-alien:c-string :external-format :ucs-2le))
+  (security (* t)))
+
+#+win32
+(sb-alien:define-alien-routine ("SetFileAttributesW" tests--set-file-attributes)
+    sb-alien:int
+  (pathname (sb-alien:c-string :external-format :ucs-2le))
+  (attributes (sb-alien:unsigned 32)))
+
+#+win32
+(defun tests--windows-aliases (root)
+  "Exercise real NTFS hard links and duplicate identities in an ordered group."
+  (let ((path (merge-pathnames "windows-held.lock" root))
+        (hard (merge-pathnames "windows-hard.lock" root)))
+    (with-file-lock (path)
+      (check (plusp (tests--create-hard-link (uiop:native-namestring hard)
+                                             (uiop:native-namestring path) nil))
+             "could not create the native hardlink fixture")
+      (multiple-value-bind (busy-p pid) (ls-flock:file-lock-busy-p hard)
+        (check (and busy-p (eql pid (ls-flock::flock--process-id)))
+               "hardlink alias did not identify its local holder")))
+    (check (equal '(one two)
+                  (multiple-value-list
+                   (ls-flock:call-with-file-locks
+                    (list path hard path)
+                    (lambda ()
+                      (dolist (alias (list path hard))
+                        (multiple-value-bind (busy-p pid) (ls-flock:file-lock-busy-p alias)
+                          (check (and busy-p (eql pid (ls-flock::flock--process-id)))
+                                 "ordered alias group did not hold its common file")))
+                      (values 'one 'two)))))
+           "ordered hardlink aliases did not preserve body values")
+    (check (not (ls-flock:file-lock-busy-p hard)) "ordered alias group did not release")))
+
+#+win32
+(defun tests--windows-access-errors (root)
+  "Distinguish real write-access denial from lock contention."
+  (let ((path (merge-pathnames "read-only.lock" root)))
+    (with-open-file (stream path :direction :output) (write-line "fixture" stream))
+    (unwind-protect
+         (progn
+           (check (plusp (tests--set-file-attributes (uiop:native-namestring path) 1))
+                  "could not mark the access-error fixture read-only")
+           (dolist (operation (list #'lease-acquire #'ls-flock:file-lock-busy-p))
+             (let ((condition (handler-case (progn (funcall operation path) nil)
+                                (ls-flock:file-lock-error (condition) condition))))
+               (check (and condition (not (typep condition 'file-lock-busy)))
+                      "access denial was not a typed non-busy lock error")
+               (check (equal path (ls-flock:file-lock-error-pathname condition))
+                      "access error did not identify the failed pathname"))))
+      (check (plusp (tests--set-file-attributes (uiop:native-namestring path) #x80))
+             "could not restore access-error fixture attributes"))))
+
+#+sbcl
+(defun tests--child-command (root)
+  "Start the owning source with its canonical dependency setup, without registry overrides."
+  (let* ((source (asdf:system-source-directory "ls-flock"))
+         (setup  (or (probe-file (merge-pathnames ".qlot/setup.lisp" source))
+                     (probe-file (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))
+                     (error "The subprocess fixture needs the project's dependency setup."))))
+    (list (uiop:native-namestring sb-ext:*runtime-pathname*)
+          "--noinform" "--no-userinit" "--no-sysinit" "--non-interactive"
+          "--load" (uiop:native-namestring setup)
+          "--eval" (format nil "(asdf:load-asd ~S)" (merge-pathnames "ls-flock.asd" source))
+          "--eval" "(ql:quickload :ls-flock :silent t)"
+          "--eval" (format nil "(assert (equal ~S (asdf:system-source-directory :ls-flock)))" source)
+          "--eval" (with-standard-io-syntax
+                     (write-to-string
+                      `(progn
+                         (ls-flock:lease-acquire ,(merge-pathnames "foreign-holder.lock" root)
+                                                :guard-pathname ,(merge-pathnames "foreign-guard.lock" root))
+                         (with-open-file (stream ,(merge-pathnames "foreign-holder.ready" root)
+                                                 :direction :output)
+                           (princ :ready stream))
+                         (sleep 30)))))))
+
+#+sbcl
 (defun tests--cross-process (root)
+  "Exercise native foreign contention, unknown Windows PID, crash release, and reuse."
+  (let* ((pathname (merge-pathnames "foreign-holder.lock" root))
+         (guard    (merge-pathnames "foreign-guard.lock" root))
+         (ready    (merge-pathnames "foreign-holder.ready" root))
+         (log      (merge-pathnames "foreign-holder.log" root))
+         (process  (uiop:launch-program (tests--child-command root)
+                                       :output log :error-output :output)))
+    (unwind-protect
+         (progn
+           (sb-ext:with-timeout 20
+             (loop until (probe-file ready) do
+               (unless (uiop:process-alive-p process)
+                 (error "Lock holder exited before readiness: ~A" (uiop:read-file-string log)))
+               (sleep 0.05)))
+           (multiple-value-bind (busy-p pid) (ls-flock:file-lock-busy-p pathname :guard-pathname guard)
+             (check busy-p "foreign lock was not busy")
+             #+win32 (check (null pid) "Windows reported an unobserved foreign PID")
+             #-win32 (when pid
+                       (check (= pid (uiop:process-info-pid process)) "wrong foreign owner PID")))
+           (let ((condition (handler-case (lease-acquire pathname :guard-pathname guard)
+                              (file-lock-busy (condition) condition))))
+             (check (typep condition 'file-lock-busy) "foreign acquisition was not typed busy")
+             #+win32
+             (check (null (ls-flock:file-lock-busy-owner-pid condition))
+                    "Windows fabricated a PID in its busy condition")))
+      (when (uiop:process-alive-p process)
+        (uiop:terminate-process process :urgent t))
+      (sb-ext:with-timeout 5 (uiop:wait-process process)))
+    (check (probe-file pathname) "crash fixture did not leave its lock file")
+    (lease-release (lease-acquire pathname :guard-pathname guard))
+    (check (not (probe-file pathname)) "could not reuse and clean up crashed holder's file")))
+
+#+(and sbcl (not win32))
+(defun tests--mixed-process (root)
   "Prove leases exclude other processes, not only other threads."
   (let* ((pathname (merge-pathnames "processes.lock" root))
          (program
@@ -141,10 +336,9 @@
                             (lambda () (with-file-lock (pathname) :entered)))))
                (unwind-protect
                     (check (sb-ext:wait-for
-                            (bordeaux-threads:with-lock-held (ls-flock::*flock-table-lock*)
-                              (let ((entry (gethash (namestring pathname)
-                                                    ls-flock::*flock-reservations*)))
-                                (and entry (ls-flock::reservation-queue entry))))
+                            (bordeaux-threads:with-lock-held
+                                ((ls-flock::flock-state-mutex (ls-flock::lease--state lease)))
+                              (ls-flock::lease--queue lease))
                             :timeout 5)
                            "a second thread did not wait for lease release")
                  (lease-release lease))
@@ -166,37 +360,21 @@
         (lease-release lease))
       (check (= (probe-exit-code) 0)
              "another process could not lock a released lease file")))
-  (let* ((pathname (merge-pathnames "foreign-holder.lock" root))
-         (ready    (merge-pathnames "foreign-holder.ready" root))
-         (holder
-           (format nil
-                   "(let ((descriptor (sb-posix:open ~S ~
-                                       (logior sb-posix:o-creat ~
-                                               sb-posix:o-rdwr) ~
-                                       #o600))) ~
-                      (sb-posix:lockf descriptor sb-posix:f-lock 0) ~
-                      (with-open-file (stream ~S :direction :output ~
-                                              :if-does-not-exist :create) ~
-                        (princ :ready stream)) ~
-                      (sleep 5) ~
-                      (sb-posix:exit 0))"
-                   (namestring pathname)
-                   (namestring ready)))
-         (process
-           (uiop:launch-program
-            (list "sbcl" "--noinform" "--non-interactive"
-                  "--no-sysinit" "--no-userinit"
-                  "--eval" "(require :sb-posix)"
-                  "--eval" holder))))
-    (unwind-protect
-         (progn
-           (loop until (probe-file ready)
-                 do (sleep 0.05))
-           (check (signals file-lock-busy (lease-acquire pathname))
-                  "a lock held by another process was not reported busy"))
-      (uiop:terminate-process process :urgent t)
-      (ignore-errors (uiop:wait-process process))))
   nil)
+
+(defun tests--registry-churn (root)
+  "Check that finished and failed acquisitions leave no registry entries."
+  (let ((held (ls-flock::flock-state-held (ls-flock::flock--current-state))))
+    (let ((before (hash-table-count held)))
+      (dotimes (index 500)
+        (with-file-lock ((merge-pathnames (format nil "item-~D.lock" index) root)) nil))
+      (check (signals ls-flock:file-lock-error (with-file-lock (root) nil))
+             "opening a directory did not fail")
+      (check (signals ls-flock:file-lock-error (lease-acquire root))
+             "leasing a directory did not fail")
+      (check (= before (hash-table-count held))
+             "completed or failed acquisitions retained reservations"))
+    nil))
 
 (defun run-tests ()
   "Run every ls-flock regression test."
@@ -210,20 +388,29 @@
             (uiop:temporary-directory)))))
     (unwind-protect
          (progn
-           (tests--scoped-locks root)
-           (tests--thread-exclusion root)
-           (tests--leases root)
-           (let ((before (hash-table-count ls-flock::*flock-reservations*)))
-             (dotimes (index 500)
-               (with-file-lock ((merge-pathnames (format nil "item-~D.lock" index) root)) nil))
-             (check (signals ls-flock:file-lock-error (with-file-lock (root) nil))
-                    "opening a directory did not fail")
-             (check (signals ls-flock:file-lock-error (lease-acquire root))
-                    "leasing a directory did not fail")
-             (check (= before (hash-table-count ls-flock::*flock-reservations*))
-                    "completed or failed acquisitions retained reservations"))
-           (tests--fork-reset root)
-           #+sbcl (tests--cross-process root))
+           (dolist (test (list (list "SCOPED" #'tests--scoped-locks)
+                               (list "THREADS" #'tests--thread-exclusion)
+                               (list "LEASES" #'tests--leases)
+                               (list "GUARDED-CLEANUP" #'tests--guarded-leases)
+                               (list "REGISTRY-CHURN" #'tests--registry-churn)
+                               #+(and sbcl (not win32))
+                               (list "MIXED-PROCESS" #'tests--mixed-process)
+                               #+(and sbcl (not win32))
+                               (list "FORK-RESET" #'tests--fork-reset)
+                               #+(and sbcl (not win32))
+                               (list "RESTART-RESET" #'tests--restart-reset)
+                               #+(and sbcl (not win32))
+                               (list "POSIX-ALIASES" #'tests--aliases)
+                               #+win32
+                               (list "NTFS-HARDLINK-GROUP" #'tests--windows-aliases)
+                               #+win32
+                               (list "TYPED-ACCESS-ERRORS" #'tests--windows-access-errors)
+                               #+sbcl
+                               (list "FOREIGN-BUSY-CRASH-REUSE" #'tests--cross-process)))
+             (funcall (second test) root)
+             (format t "~&PASS ~A~%" (first test)))
+           #+win32
+           (format t "~&SKIP POSIX-FORK-RESTART: unavailable native POSIX descriptor fixtures.~%"))
       (uiop:delete-directory-tree root
                                   :validate          t
                                   :if-does-not-exist :ignore)))
